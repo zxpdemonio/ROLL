@@ -38,7 +38,13 @@ class CudaPlatform(Platform):
             "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
             "JE_ARROW_MALLOC_CONF": "background_thread:false", # https://github.com/apache/arrow/issues/44342
             "TORCHINDUCTOR_COMPILE_THREADS": "2",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            # Expandable segments are the default for dense training, but the
+            # sparse weight reload path re-maps large host->device tensors
+            # every generation and the per-map cuMemMap cost dominates it.
+            # Allow the caller to pick the allocator configuration.
+            "PYTORCH_CUDA_ALLOC_CONF": os.getenv(
+                "ROLL_PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"
+            ),
             "NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "0"),  # https://github.com/NVIDIA/nccl/issues/1234
             "NCCL_NVLS_ENABLE": "0",
             "NVTE_BWD_LAYERNORM_SM_MARGIN": os.getenv('NVTE_BWD_LAYERNORM_SM_MARGIN', "0"),

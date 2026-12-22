@@ -203,7 +203,7 @@ class Worker:
             self.logger.warning("worker has not strategy")
 
     def setup_model_update(self, *args, **kwargs):
-        self.strategy.setup_model_update(*args, **kwargs)
+        return self.strategy.setup_model_update(*args, **kwargs)
 
     def setup_collective_group(self, *args, **kwargs):
         if getattr(self, "strategy", None) is not None:

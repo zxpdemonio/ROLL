@@ -467,11 +467,20 @@ class FSDP2StrategyBase(InferenceStrategy):
     def _reload_model_params_from_backend(self):
         """One flat H2D transfer per group; the backend rebuilds the params (see
         get_tensors). Keys are kept: train_step deletes them after the update."""
+        import os as _os, time as _time
+        _t = _time.perf_counter()
         backend = self._get_offload_backend()
         for key, (dtype, tag) in self._offload_keys:
             backend.get_tensors(key, self._offload_param_groups[(dtype, tag)],
                                 device=current_platform.device_type, replicated_over=self._replication_group(tag))
+        _get_s = _time.perf_counter() - _t
+        _t = _time.perf_counter()
         self._reset_fsdp_sharded_params()
+        if "model_update" in _os.environ.get("roll_EXEC_FUNC_NAME", ""):
+            logger.info(
+                "[FSDP2] reload get %.3fs reset %.3fs keys %d",
+                _get_s, _time.perf_counter() - _t, len(self._offload_keys),
+            )
 
     def _can_checkpoint_from_store(self, asynchronous: bool) -> bool:
         """Use the zero-copy checkpoint path only for a local, full CPU store."""
@@ -1262,6 +1271,19 @@ class FSDP2StrategyBase(InferenceStrategy):
             f"kv heads are repeated to ensure correctness."
         )
 
+    def _model_update_shares_infer_gpu(self) -> bool:
+        pipeline = getattr(self.worker, "pipeline_config", None)
+        infer = getattr(pipeline, "actor_infer", None)
+        if pipeline is None or infer is None:
+            return True
+        from roll.configs.worker_config import is_actor_infer_overlapping_with_any_cluster
+        return is_actor_infer_overlapping_with_any_cluster(
+            infer,
+            actor_train=getattr(pipeline, "actor_train", None),
+            reference=getattr(pipeline, "reference", None),
+            critic=getattr(pipeline, "critic", None),
+        )
+
     def load_states(self, include=None, non_blocking=False):
         """Load states from offload backend."""
         if self.cpu_offload_enabled:
@@ -1271,12 +1293,25 @@ class FSDP2StrategyBase(InferenceStrategy):
             return
 
         if include is None or OffloadStateType.model_params in include:
+            import os as _os, time as _time
+            _updating = "model_update" in _os.environ.get("roll_EXEC_FUNC_NAME", "")
+            _t = _time.perf_counter()
             if self._offload_keys:
                 self._reload_model_params_from_backend()
+                _branch = "flat"
             else:
-                # Simple device move (no prior backend offload)
+                # One non-blocking move plus a single sync. The default
+                # per-parameter sync is what made model_update spend seconds
+                # bringing this rank's own shard back.
                 device = current_platform.current_device()
-                self.model.to(device, non_blocking=non_blocking)
+                self.model.to(device, non_blocking=True if _updating else non_blocking)
+                _branch = "module_to"
+            if _updating and torch.cuda.is_available():
+                torch.cuda.synchronize()
+                logger.info(
+                    "[FSDP2] model_update load branch=%s keys=%d %.3fs",
+                    _branch, len(self._offload_keys), _time.perf_counter() - _t,
+                )
 
         if include is None or OffloadStateType.optimizer_states in include:
             self._move_optimizer_states(current_platform.current_device(), non_blocking=non_blocking)
@@ -1290,8 +1325,13 @@ class FSDP2StrategyBase(InferenceStrategy):
             return
 
         if include is None or OffloadStateType.model_params in include:
+            updating = "model_update" in os.environ.get("roll_EXEC_FUNC_NAME", "")
             self._offload_model_params_to_backend()
-            clear_memory()
+            # Host copy is already current. If inference does not share these
+            # GPUs, flushing the caching allocator only delays the next step.
+            _skip_clear = updating and not self._model_update_shares_infer_gpu()
+            if not _skip_clear:
+                clear_memory()
             self._log_offload_summary()
 
         if include is None or OffloadStateType.optimizer_states in include:
@@ -2114,6 +2154,9 @@ class FSDP2TrainStrategy(FSDP2InferStrategy, TrainStrategy):
     def setup_model_update(self, infer_cluster, model_update_name: str):
         assert model_update_name not in self.weight_updaters
         is_lora = self.worker_config.model_args.lora_target is not None
+        prewarmed_writer = getattr(self, "_sparse_prewarm_writer", None)
+        if prewarmed_writer is not None:
+            prewarmed_writer.attach_model_update_name(model_update_name)
         self.weight_updaters[model_update_name] = FSDP2WeightUpdater(
             pipeline_config=self.worker.pipeline_config,
             infer_cluster=infer_cluster,
@@ -2122,7 +2165,44 @@ class FSDP2TrainStrategy(FSDP2InferStrategy, TrainStrategy):
             model=self.unwrap_model(),
             is_lora=is_lora,
             adapter_name=self.worker.rollout_adapter_name,
+            prewarmed_writer=prewarmed_writer,
         )
+        return dict(getattr(self.weight_updaters[model_update_name], "_prewarm_metrics", {}) or {})
+
+    def begin_sparse_prewarm(self):
+        """Capture static writer geometry while the training model is still loaded."""
+
+        if not getattr(self.worker_config, "enable_mooncake_reshard", False):
+            return None
+        if getattr(self, "_sparse_prewarm_writer", None) is None:
+            from roll.utils.sparse_weight.fsdp_writer import FSDPSparseWriter
+
+            is_lora = self.worker_config.model_args.lora_target is not None
+            self._sparse_prewarm_writer = FSDPSparseWriter(
+                model=self.unwrap_model(),
+                worker_config=self.worker_config,
+                pipeline_config=self.worker.pipeline_config,
+                is_lora=is_lora,
+            )
+            infer = getattr(self.worker.pipeline_config, "actor_infer", None)
+            infer_name = getattr(infer, "name", None) or "actor_infer"
+            src_name = self.worker.cluster_name or "actor_train"
+            self._sparse_prewarm_writer.model_update_name = (
+                f"model_update/{src_name}_2_{infer_name}"
+            )
+            self._sparse_prewarm_writer.begin_prewarm()
+            # Readers build both plans during their own startup. The table has
+            # to be in the store before that startup runs.
+            self._sparse_prewarm_writer.publish_static_record_table()
+        return self._sparse_prewarm_writer
+
+    def finish_sparse_prewarm(self):
+        """Allocate and register publish arenas once GPU memory is free."""
+
+        writer = getattr(self, "_sparse_prewarm_writer", None)
+        if writer is None:
+            return {}
+        return writer.finish_prewarm()
 
     def model_update(self, model_update_name: str):
         return self.weight_updaters[model_update_name].model_update()

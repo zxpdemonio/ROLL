@@ -1,9 +1,10 @@
+import os
 import gc
 import hashlib
 import json
 import time
 from collections import OrderedDict
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import torch
 import vllm
@@ -67,6 +68,18 @@ class WorkerBase:
         # Weight reload uses the LoRA rename mapper available since vLLM 0.29.
         self._use_layerwise_reload = Version(vllm.__version__) >= Version("0.29.0")
         self._layerwise_reload_active = False
+        if os.environ.get("ROLL_SPARSE_BUILD_PLANS_AT_START") == "1":
+            name = os.environ.get("ROLL_SPARSE_MODEL_UPDATE_NAME", "model")
+            world = int(os.environ.get("ROLL_SPARSE_WRITER_WORLD_SIZE", "0") or 0)
+            logger.info(
+                "building sparse read plans during reader startup name=%s writers=%s",
+                name, world,
+            )
+            self.prime_sparse_weight_layout(
+                model_update_name=name,
+                writer_world_size=world,
+                at_startup=True,
+            )
 
     def reload_model(self):
         if not self.weight_loaded:
@@ -125,6 +138,13 @@ class WorkerBase:
         assert (self.weight_loaded and self.kv_cache_loaded) or (not self.weight_loaded and not self.kv_cache_loaded)
         if not self.weight_loaded:
             return
+        # Level 2 discards the model allocations; release any Mooncake direct
+        # registrations while the old addresses are still valid. Level 1 keeps
+        # weights resident and preserves the cached registrations on the hot path.
+        if isinstance(level, int) and level >= 2:
+            reader = getattr(self, "_sparse_reader_obj", None)
+            if reader is not None:
+                reader.invalidate_registrations()
         self.sleep(level)
         self.weight_loaded = False
         self.kv_cache_loaded = False
@@ -176,6 +196,41 @@ class WorkerBase:
                 self.tensor_lora_manager.add_weight(name, weight)
             return
         self.load_weights([(name, weight) for name, weight in named_params])
+
+    def _sparse_reader(self, model_update_name: Optional[str] = None):
+        reader = getattr(self, "_sparse_reader_obj", None)
+        if reader is not None and (model_update_name is None or reader.model_update_name == model_update_name):
+            return reader
+        from roll.utils.sparse_weight.vllm_reader import VllmSparseReader
+        self._sparse_reader_obj = VllmSparseReader(
+            model=self.model_runner.model,
+            model_update_name=model_update_name or "model",
+            rank=getattr(self, "rank", 0),
+        )
+        return self._sparse_reader_obj
+
+    def apply_sparse_weight_update(
+        self, generation: int = 1, writer_world_size: int = 1, model_update_name: str = "model"
+    ):
+        self.reload_model()
+        metrics = self._sparse_reader(model_update_name).update(
+            generation=generation, writer_world_size=writer_world_size
+        )
+        self.process_weights_after_loading()
+        return metrics
+
+    def prime_sparse_weight_layout(
+        self,
+        model_update_name: str = "model",
+        writer_world_size: int = 0,
+        at_startup: bool = False,
+    ):
+        self.reload_model()
+        metrics = self._sparse_reader(model_update_name).prime(
+            writer_world_size=writer_world_size,
+            at_startup=at_startup,
+        )
+        return {"rank": getattr(self, "rank", 0), **metrics}
 
     def process_weights_after_loading(self):
         if self._use_layerwise_reload:
